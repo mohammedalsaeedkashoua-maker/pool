@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Pool Assist</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{width:100%;height:100%;overflow:hidden;background:transparent;font-family:system-ui,sans-serif}
+  #overlay{position:fixed;inset:0;pointer-events:none;z-index:1}
+  canvas{position:absolute;inset:0;width:100%;height:100%}
+  #panel{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);display:flex;gap:6px;padding:8px 10px;border-radius:14px;background:rgba(12,16,24,.9);backdrop-filter:blur(12px);border:1px solid rgba(120,200,255,.25);pointer-events:auto;z-index:10;flex-wrap:wrap;justify-content:center}
+  .btn{padding:7px 11px;border-radius:9px;border:1px solid rgba(120,200,255,.3);background:rgba(30,45,70,.9);color:#cfe8ff;font-size:12px;font-weight:600;cursor:pointer;user-select:none;transition:.15s}
+  .btn:active{background:rgba(60,140,255,.6);transform:scale(.96)}
+  .btn.on{background:rgba(40,180,120,.85);color:#031a10;border-color:rgba(80,255,180,.6)}
+  #stats{position:fixed;top:10px;right:10px;padding:6px 10px;border-radius:9px;background:rgba(12,16,24,.85);color:#8ecbff;font-size:10px;font-family:monospace;pointer-events:none;line-height:1.7;border:1px solid rgba(120,200,255,.2);z-index:10}
+  #warn{position:fixed;top:10px;left:10px;padding:6px 10px;border-radius:9px;background:rgba(60,12,12,.9);color:#ffb0b0;font-size:10px;font-family:monospace;pointer-events:none;line-height:1.7;border:1px solid rgba(255,80,80,.3);z-index:10;display:none;max-width:55vw}
+  #toast{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);padding:12px 20px;border-radius:12px;background:rgba(12,16,24,.95);color:#cfe8ff;font-size:14px;border:1px solid rgba(120,200,255,.4);z-index:20;display:none;text-align:center}
+</style>
+</head>
+<body>
+<canvas id="overlay"></canvas>
+<div id="stats">جاري التحميل…</div>
+<div id="warn"></div>
+<div id="toast"></div>
+<div id="panel">
+  <div class="btn" id="btnAim">تصويب تلقائي</div>
+  <div class="btn on" id="btnPath">رسم المسار</div>
+  <div class="btn" id="btnCalib">معايرة</div>
+  <div class="btn" id="btnPower">قوة</div>
+</div>
+
+<script>
+const CFG = { ballRadius: 14, friction: 0.982, maxSteps: 900, speedThreshold: 0.08, cushionLoss: 0.86, pocketRadius: 22 };
+const state = { cue:{x:0,y:0,active:true}, balls:[], pockets:[], aim:0, power:0.7, table:{x:0,y:0,w:0,h:0}, ready:false, source:'none' };
+let autoAim = false, drawPath = true, calibrating = false, calibPoints = [];
+let fps = 0, frames = 0, fpsTime = 0;
+
+const canvas = document.getElementById('overlay'), ctx = canvas.getContext('2d');
+let W = 0, H = 0;
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1; W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr; canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize); resize();
+
+function showToast(msg, ms) { const t = document.getElementById('toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(t._to); t._to = setTimeout(() => { t.style.display = 'none'; }, ms || 2000); }
+function showWarn(msg) { const w = document.getElementById('warn'); w.style.display = 'block'; w.textContent = msg; }
+function normalizeAngle(a) { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; }
+
+function traceShot(start, angle, power) {
+  const path = [{ x: start.x, y: start.y }]; let x = start.x, y = start.y;
+  let vx = Math.cos(angle) * power, vy = Math.sin(angle) * power;
+  let collision = null, pocket = null;
+  for (let i = 0; i < CFG.maxSteps; i++) {
+    x += vx; y += vy; vx *= CFG.friction; vy *= CFG.friction;
+    for (const b of state.balls) {
+      if (!b.active) continue;
+      if (Math.abs(b.x - start.x) < 1 && Math.abs(b.y - start.y) < 1) continue;
+      const d = Math.hypot(x - b.x, y - b.y);
+      if (d < CFG.ballRadius * 2 - 1) {
+        const nx = (b.x - x) / d, ny = (b.y - y) / d;
+        const targetAngle = Math.atan2(ny, nx);
+        collision = { x: b.x, y: b.y, targetId: b.id, targetAngle, incoming: Math.atan2(vy, vx) };
+        path.push({ x: b.x, y: b.y });
+        const tt = traceToPocket(b, targetAngle);
+        if (tt.pocket) { pocket = tt.pocket; collision.targetPath = tt.path; }
+        return { path, collision, pocket };
+      }
+    }
+    if (x < state.table.x + CFG.ballRadius) { x = state.table.x + CFG.ballRadius; vx = -vx * CFG.cushionLoss; }
+    if (x > state.table.x + state.table.w - CFG.ballRadius) { x = state.table.x + state.table.w - CFG.ballRadius; vx = -vx * CFG.cushionLoss; }
+    if (y < state.table.y + CFG.ballRadius) { y = state.table.y + CFG.ballRadius; vy = -vy * CFG.cushionLoss; }
+    if (y > state.table.y + state.table.h - CFG.ballRadius) { y = state.table.y + state.table.h - CFG.ballRadius; vy = -vy * CFG.cushionLoss; }
+    for (const p of state.pockets) {
+      if (Math.hypot(x - p.x, y - p.y) < CFG.pocketRadius) { pocket = p; path.push({ x: p.x, y: p.y }); return { path, collision, pocket }; }
+    }
+    path.push({ x, y });
+    if (Math.abs(vx) < CFG.speedThreshold && Math.abs(vy) < CFG.speedThreshold) break;
+  }
+  return { path, collision, pocket };
+}
+
+function traceToPocket(ball, angle) {
+  const path = [{ x: ball.x, y: ball.y }]; let x = ball.x, y = ball.y;
+  let vx = Math.cos(angle), vy = Math.sin(angle);
+  for (let i = 0; i < 400; i++) {
+    x += vx * 0.9; y += vy * 0.9; vx *= CFG.friction; vy *= CFG.friction;
+    if (x < state.table.x + CFG.ballRadius) { x = state.table.x + CFG.ballRadius; vx = -vx * CFG.cushionLoss; }
+    if (x > state.table.x + state.table.w - CFG.ballRadius) { x = state.table.x + state.table.w - CFG.ballRadius; vx = -vx * CFG.cushionLoss; }
+    if (y < state.table.y + CFG.ballRadius) { y = state.table.y + CFG.ballRadius; vy = -vy * CFG.cushionLoss; }
+    if (y > state.table.y + state.table.h - CFG.ballRadius) { y = state.table.y + state.table.h - CFG.ballRadius; vy = -vy * CFG.cushionLoss; }
+    for (const p of state.pockets) {
+      if (Math.hypot(x - p.x, y - p.y) < CFG.pocketRadius) { path.push({ x: p.x, y: p.y }); return { path, pocket: p }; }
+    }
+    path.push({ x, y });
+    if (Math.abs(vx) < 0.05 && Math.abs(vy) < 0.05) break;
+  }
+  return { path, pocket: null };
+}
+
+function computeAllShots() {
+  const shots = [];
+  for (const b of state.balls) {
+    if (!b.active) continue;
+    for (const p of state.pockets) {
+      const angleToPocket = Math.atan2(p.y - b.y, p.x - b.x);
+      const contactX = b.x - Math.cos(angleToPocket) * CFG.ballRadius * 2;
+      const contactY = b.y - Math.sin(angleToPocket) * CFG.ballRadius * 2;
+      const angleFromCue = Math.atan2(contactY - state.cue.y, contactX - state.cue.x);
+      const trace = traceShot({ x: state.cue.x, y: state.cue.y }, angleFromCue, 1.0);
+      if (!trace.collision || trace.collision.targetId === b.id) {
+        shots.push({ ballId: b.id, angle: angleFromCue, pocket: p });
+      }
+    }
+  }
+  shots.sort((a, b) => Math.abs(normalizeAngle(a.angle - state.aim)) - Math.abs(normalizeAngle(b.angle - state.aim)));
+  return shots;
+}
+
+function render() {
+  ctx.clearRect(0, 0, W, H);
+  if (!state.ready) { document.getElementById('stats').textContent = 'في انتظار بيانات اللعبة…'; requestAnimationFrame(render); return; }
+  
+  for (const b of state.balls) {
+    if (!b.active) continue;
+    ctx.beginPath(); ctx.arc(b.x, b.y, CFG.ballRadius, 0, Math.PI * 2);
+    ctx.fillStyle = b.color || '#e8e8e8'; ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,.4)'; ctx.lineWidth = 1.5; ctx.stroke();
+  }
+  
+  ctx.beginPath(); ctx.arc(state.cue.x, state.cue.y, CFG.ballRadius, 0, Math.PI * 2);
+  ctx.fillStyle = '#fff'; ctx.fill(); ctx.strokeStyle = '#4488ff'; ctx.lineWidth = 2.5; ctx.stroke();
+  
+  for (const p of state.pockets) { ctx.beginPath(); ctx.arc(p.x, p.y, CFG.pocketRadius, 0, Math.PI * 2); ctx.strokeStyle = 'rgba(68,136,255,.7)'; ctx.lineWidth = 2; ctx.stroke(); }
+  
+  if (drawPath) {
+    const trace = traceShot({ x: state.cue.x, y: state.cue.y }, state.aim, state.power);
+    ctx.beginPath(); ctx.moveTo(trace.path[0].x, trace.path[0].y);
+    for (let i = 1; i < trace.path.length; i++) ctx.lineTo(trace.path[i].x, trace.path[i].y);
+    ctx.strokeStyle = 'rgba(255,68,102,.85)'; ctx.lineWidth = 2.5; ctx.setLineDash([6, 5]); ctx.stroke(); ctx.setLineDash([]);
+    if (trace.collision) { ctx.beginPath(); ctx.arc(trace.collision.x, trace.collision.y, 4, 0, Math.PI * 2); ctx.fillStyle = '#ffcc44'; ctx.fill(); }
+    if (trace.collision && trace.collision.targetPath) {
+      ctx.beginPath(); ctx.moveTo(trace.collision.targetPath[0].x, trace.collision.targetPath[0].y);
+      for (let i = 1; i < trace.collision.targetPath.length; i++) ctx.lineTo(trace.collision.targetPath[i].x, trace.collision.targetPath[i].y);
+      ctx.strokeStyle = 'rgba(68,255,136,.8)'; ctx.lineWidth = 2; ctx.stroke();
+    }
+    if (trace.pocket) { ctx.beginPath(); ctx.arc(trace.pocket.x, trace.pocket.y, CFG.pocketRadius + 4, 0, Math.PI * 2); ctx.strokeStyle = '#4488ff'; ctx.lineWidth = 3; ctx.stroke(); }
+  }
+  
+  if (autoAim) {
+    const shots = computeAllShots();
+    if (shots.length > 0) {
+      const best = shots[0];
+      ctx.beginPath(); ctx.moveTo(state.cue.x, state.cue.y); ctx.lineTo(state.cue.x + Math.cos(best.angle) * 300, state.cue.y + Math.sin(best.angle) * 300);
+      ctx.strokeStyle = 'rgba(255,204,68,.9)'; ctx.lineWidth = 3; ctx.stroke();
+      if (window.NativeBridge && window.NativeBridge.setAim) { try { window.NativeBridge.setAim(best.angle); } catch (e) {} }
+    }
+  }
+  
+  frames++; const now = performance.now();
+  if (now - fpsTime > 500) { fps = Math.round(frames * 1000 / (now - fpsTime)); frames = 0; fpsTime = now; }
+  document.getElementById('stats').innerHTML = `FPS: ${fps}<br>كور: ${state.balls.filter(b => b.active).length}<br>مصدر: ${state.source}<br>زاوية: ${(state.aim * 180 / Math.PI).toFixed(1)}°<br>قوة: ${(state.power * 100).toFixed(0)}%`;
+  
+  requestAnimationFrame(render);
+}
+
+window.onGameState = function(json) {
+  try {
+    const data = typeof json === 'string' ? JSON.parse(json) : json;
+    if (!data) return;
+    if (data.cue) state.cue = data.cue;
+    if (data.balls) state.balls = data.balls;
+    if (data.pockets) state.pockets = data.pockets;
+    if (data.table) state.table = data.table;
+    if (typeof data.aim === 'number') state.aim = data.aim;
+    if (typeof data.power === 'number') state.power = data.power;
+    if (data.source) state.source = data.source;
+    state.ready = true;
+  } catch (e) {}
+};
+
+let dragging = false;
+canvas.addEventListener('touchstart', e => { if (calibrating) return; dragging = true; }, { passive: true });
+canvas.addEventListener('touchmove', e => {
+  if (!dragging || calibrating) return;
+  const t = e.touches[0]; const dx = t.clientX - state.cue.x; const dy = t.clientY - state.cue.y;
+  state.aim = Math.atan2(dy, dx);
+}, { passive: true });
+canvas.addEventListener('touchend', () => { dragging = false; });
+
+document.getElementById('btnAim').addEventListener('click', function() { autoAim = !autoAim; this.classList.toggle('on', autoAim); showToast(autoAim ? 'تصويب تلقائي شغال' : 'تصويب تلقائي وقف'); });
+document.getElementById('btnPath').addEventListener('click', function() { drawPath = !drawPath; this.classList.toggle('on', drawPath); });
+document.getElementById('btnPower').addEventListener('click', function() {
+  const p = prompt('القوة (0.1 - 1.0):', state.power.toFixed(2));
+  if (p !== null) { const v = parseFloat(p); if (!isNaN(v) && v >= 0.1 && v <= 1.0) { state.power = v; showToast('القوة: ' + (v * 100).toFixed(0) + '%'); } }
+});
+document.getElementById('btnCalib').addEventListener('click', function() {
+  calibrating = !calibrating; this.classList.toggle('on', calibrating);
+  if (calibrating) { calibPoints = []; document.getElementById('stats').textContent = 'معايرة: اضغط الركن 1 (أعلى يسار)'; startCalibration(); }
+  else { document.getElementById('stats').textContent = 'المعايرة أُلغيت'; }
+});
+
+function startCalibration() {
+  const handler = e => {
+    if (!calibrating) { canvas.removeEventListener('click', handler); return; }
+    const rect = canvas.getBoundingClientRect();
+    const p = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    calibPoints.push(p);
+    if (calibPoints.length === 4) {
+      const xs = calibPoints.map(p => p.x); const ys = calibPoints.map(p => p.y);
+      state.table = { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
+      state.pockets = [
+        { x: state.table.x + 8, y: state.table.y + 8 }, { x: state.table.x + state.table.w / 2, y: state.table.y + 4 }, { x: state.table.x + state.table.w - 8, y: state.table.y + 8 },
+        { x: state.table.x + 8, y: state.table.y + state.table.h - 8 }, { x: state.table.x + state.table.w / 2, y: state.table.y + state.table.h - 4 }, { x: state.table.x + state.table.w - 8, y: state.table.y + state.table.h - 8 },
+      ];
+      state.ready = true; calibrating = false; document.getElementById('btnCalib').classList.remove('on');
+      document.getElementById('stats').textContent = 'تمت المعايرة ✓';
+      if (window.NativeBridge && window.NativeBridge.calibrate) { try { window.NativeBridge.calibrate(state.table.x, state.table.y, state.table.x + state.table.w, state.table.y + state.table.h); } catch (e) {} }
+      canvas.removeEventListener('click', handler);
+    } else { document.getElementById('stats').textContent = `معايرة: ${calibPoints.length}/4`; }
+  };
+  canvas.addEventListener('click', handler);
+}
+
+setTimeout(() => {
+  if (!window.NativeBridge) return;
+  try { if (window.NativeBridge.isRooted()) showWarn('root مكتشف — استخدم Magisk Hide'); } catch (e) {}
+}, 2000);
+
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
